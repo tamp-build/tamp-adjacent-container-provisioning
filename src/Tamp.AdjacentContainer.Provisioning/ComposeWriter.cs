@@ -26,8 +26,8 @@ internal static class ComposeWriter
         if (az is not null) WriteAzurite(yaml, az);
         if (sb is not null) WriteServiceBus(yaml, sb);
 
-        yaml.Append("\n");
-        yaml.Append("volumes:\n");
+        // A bare "volumes:" key is null, which docker compose rejects ("volumes must be a mapping").
+        if (pg is not null || az is not null) yaml.Append("\nvolumes:\n");
         if (pg is not null) yaml.Append($"  {pg.ServiceName}-data: {{}}\n");
         if (az is not null) yaml.Append($"  {az.ServiceName}-data: {{}}\n");
 
@@ -73,28 +73,76 @@ internal static class ComposeWriter
         yaml.Append( "      retries: 20\n");
     }
 
+    // Logs in with sqlcmd where the image has one (its directory name differs between versions), because the
+    // port opens before logins are accepted. An image without sqlcmd gets a check of the port only.
+    private const string SqlHealthScript =
+        "for s in /opt/mssql-tools*/bin/sqlcmd; do " +
+        "if [ -x \"$s\" ]; then SQLCMDPASSWORD=\"$MSSQL_SA_PASSWORD\" exec \"$s\" -C -S localhost -U sa -l 3 -b -Q 'SELECT 1'; fi; " +
+        "done; exec 3<>/dev/tcp/localhost/1433";
+
     private static void WriteServiceBus(StringBuilder yaml, ServiceBusEmulatorSidecar sb)
     {
+        var password = sb.SqlPassword is null
+            ? "\"${MSSQL_SA_PASSWORD:?set it to the SQL Server sa password for the Service Bus emulator, or call WithSqlPassword}\""
+            : Quote(sb.SqlPassword);
+
         yaml.Append($"  {sb.ServiceName}:\n");
         yaml.Append($"    image: {sb.Image}\n");
         yaml.Append( "    restart: unless-stopped\n");
         yaml.Append( "    environment:\n");
         yaml.Append($"      ACCEPT_EULA: {sb.EmulatorAcceptEula}\n");
-        yaml.Append( "      SQL_SERVER: ${SQL_SERVER:-mssql}\n");
-        yaml.Append( "      MSSQL_SA_PASSWORD: ${MSSQL_SA_PASSWORD:-emulator-pwd-Aa1!}\n");
+        yaml.Append($"      SQL_SERVER: ${{SQL_SERVER:-{sb.SqlServiceName}}}\n");
+        yaml.Append($"      MSSQL_SA_PASSWORD: {password}\n");
+        if (sb.SqlWaitIntervalSeconds is { } wait)
+            yaml.Append($"      SQL_WAIT_INTERVAL: \"{wait}\"\n");
         yaml.Append( "    ports:\n");
         yaml.Append($"      - \"{sb.HostPort}:5672\"\n");
+        yaml.Append($"      - \"{sb.ManagementHostPort}:5300\"\n");
         if (!string.IsNullOrEmpty(sb.ConfigJsonPath))
         {
             yaml.Append( "    volumes:\n");
             yaml.Append($"      - {sb.ConfigJsonPath}:/ServiceBus_Emulator/ConfigFiles/Config.json:ro\n");
         }
+        yaml.Append( "    depends_on:\n");
+        yaml.Append($"      {sb.SqlServiceName}:\n");
+        yaml.Append( "        condition: service_healthy\n");
+        // No healthcheck here: the image is distroless, so there is nothing in it to run one with.
+
+        yaml.Append($"  {sb.SqlServiceName}:\n");
+        yaml.Append($"    image: {sb.SqlImage}\n");
+        yaml.Append( "    restart: unless-stopped\n");
+        yaml.Append( "    environment:\n");
+        yaml.Append($"      ACCEPT_EULA: {sb.EmulatorAcceptEula}\n");
+        yaml.Append($"      MSSQL_SA_PASSWORD: {password}\n");
         yaml.Append( "    healthcheck:\n");
-        yaml.Append( "      test: [\"CMD-SHELL\", \"nc -z localhost 5672 || exit 1\"]\n");
+        yaml.Append($"      test: [\"CMD\", \"/bin/bash\", \"-c\", {Quote(SqlHealthScript)}]\n");
         yaml.Append( "      interval: 2s\n");
         yaml.Append( "      timeout: 5s\n");
-        yaml.Append( "      retries: 30\n");
+        yaml.Append( "      retries: 60\n");
+
+        // Asks the emulator from outside, so that "docker compose up --wait" has a healthcheck to wait for.
+        var healthScript =
+            $"exec 3<>/dev/tcp/{sb.ServiceName}/5300 && " +
+            $"printf 'GET /health HTTP/1.0\\r\\nHost: {sb.ServiceName}\\r\\n\\r\\n' >&3 && " +
+            "read -r _ status _ <&3 && [ \"$status\" = 200 ]";
+        yaml.Append($"  {sb.ServiceName}-ready:\n");
+        yaml.Append($"    image: {sb.SqlImage}\n");
+        yaml.Append( "    restart: unless-stopped\n");
+        yaml.Append( "    init: true\n");
+        yaml.Append( "    entrypoint: [\"sleep\", \"infinity\"]\n");
+        yaml.Append( "    depends_on:\n");
+        yaml.Append($"      - {sb.ServiceName}\n");
+        yaml.Append( "    healthcheck:\n");
+        yaml.Append($"      test: [\"CMD\", \"/bin/bash\", \"-c\", {Quote(healthScript)}]\n");
+        yaml.Append($"      start_period: {sb.SqlWaitIntervalSeconds ?? 20}s\n");
+        yaml.Append( "      interval: 2s\n");
+        yaml.Append( "      timeout: 5s\n");
+        yaml.Append( "      retries: 45\n");
     }
+
+    /// <summary>A double-quoted YAML scalar that docker compose reads back as exactly <paramref name="value"/>: no interpolation.</summary>
+    private static string Quote(string value) =>
+        "\"" + value.Replace("\\", "\\\\").Replace("\"", "\\\"").Replace("$", "$$") + "\"";
 }
 
 /// <summary>Builds the env-var dictionary that <c>Tamp.AdjacentContainer</c>'s fixture-side <c>AcquireAsync</c> reads.</summary>

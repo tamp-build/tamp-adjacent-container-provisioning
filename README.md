@@ -98,11 +98,30 @@ var spec = AdjacentSidecars.ProvisionAll()
     .WithServiceBusEmulator(s => s
         .WithImage("mcr.microsoft.com/azure-messaging/servicebus-emulator:latest")
         .WithHostPort(5672)
-        .WithConfigJson("./sbus-config.json"))
+        .WithManagementHostPort(5300)               // management API and /health
+        .WithConfigJson("./sbus-config.json")
+        .WithSqlImage("mcr.microsoft.com/mssql/server:2022-latest")
+        .WithSqlPassword(sqlPassword)               // or leave it out and set MSSQL_SA_PASSWORD
+        .WithSqlWaitInterval(1))
     .Build();
 ```
 
 `Build()` validates that at least one sidecar is configured. Same inputs always produce byte-identical YAML.
+
+### Service Bus emulator: SQL Server, password and license terms
+
+The emulator [stores its data in SQL Server](https://learn.microsoft.com/en-us/azure/service-bus-messaging/test-locally-with-service-bus-emulator), so `WithServiceBusEmulator` generates three compose services:
+
+| Service | What it is |
+|---|---|
+| `servicebus` | The emulator. AMQP on host port 5672, management API and `/health` on host port 5300 (both shifted per worker unless you set them). It starts once SQL Server accepts logins. |
+| `mssql` | SQL Server, `mcr.microsoft.com/mssql/server:2022-latest`. Not published on the host. |
+| `servicebus-ready` | Becomes healthy when the emulator's `/health` answers 200. The emulator image has no shell, so it cannot run a healthcheck itself; this service is what `docker compose up --wait` waits for. It runs from the SQL Server image, so nothing else is pulled. |
+
+- **You must supply the `sa` password.** There is no default. Either call `WithSqlPassword(...)`, which writes the value into the generated YAML, or set the `MSSQL_SA_PASSWORD` environment variable for every `docker compose` call on the file (`up` and `down`), which keeps it out of the file. Without either, `docker compose` stops with an error that names the variable. SQL Server's [password policy](https://learn.microsoft.com/en-us/sql/relational-databases/security/password-policy) applies: with a weaker password SQL Server exits and `up` fails.
+- **`ACCEPT_EULA` is `Y` by default and covers two products**: the [Service Bus emulator](https://github.com/Azure/azure-service-bus-emulator-installer/blob/main/EMULATOR_EULA.txt) and [SQL Server on Linux](https://go.microsoft.com/fwlink/?LinkId=746388). If you do not accept both, do not use this sidecar. With `EmulatorAcceptEula = "N"` the emulator exits and `up` fails, but the SQL Server image starts regardless.
+- `WithSqlWaitInterval(seconds)` sets how long the emulator waits before it first contacts SQL Server. The image's default is 20 seconds. SQL Server is already healthy by then, so `1` is enough and saves the wait.
+- A `SQL_SERVER` environment variable, if set, still overrides the SQL Server host name the emulator uses.
 
 ### Spec
 
@@ -131,8 +150,8 @@ See [docs/pipelines.md](docs/pipelines.md) for canonical ADO / GitHub Actions / 
 
 ## What's NOT in 0.1.0
 
-- **Dynamic port allocation.** Default ports are pinned (5432 for Postgres, 10000-10002 for Azurite, 5672 for Service Bus). CI agents typically have nothing else on those ports; adopters who do override per-resource via `WithHostPort` / `WithBlobPort` / etc. If multiple parallel Tamp builds share an agent, use unique `WithProjectName` AND override ports to avoid collision.
-- **Healthcheck waiting from within the library.** The compose YAML declares healthchecks for every service; pair with `Docker.Compose.Up(... .SetWait())` to block on them. The library doesn't poll docker itself — that's the Docker.V27 wrapper's job.
+- **Dynamic port allocation.** Default ports are pinned (5432 for Postgres, 10000-10002 for Azurite, 5672 and 5300 for Service Bus). CI agents typically have nothing else on those ports; adopters who do override per-resource via `WithHostPort` / `WithBlobPort` / etc. If multiple parallel Tamp builds share an agent, use unique `WithProjectName` AND override ports to avoid collision.
+- **Healthcheck waiting from within the library.** The compose YAML declares a healthcheck for every sidecar (for the Service Bus emulator, on its `servicebus-ready` service); pair with `Docker.Compose.Up(... .SetWait())` to block on them. The library doesn't poll docker itself — that's the Docker.V27 wrapper's job.
 - **Per-test-class isolation.** Sidecars are shared across all test classes in a Tamp build run. Test code uses `IClassFixture<T>` (xUnit) or equivalent to share connections; reset state via `DROP SCHEMA` per test class. See [`Tamp.AdjacentContainer` README → Schema state in adjacent mode](https://github.com/tamp-build/tamp-adjacent-container#schema-state-in-adjacent-mode).
 
 ## Pairs with

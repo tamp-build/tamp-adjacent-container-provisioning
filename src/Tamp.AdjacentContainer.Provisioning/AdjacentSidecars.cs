@@ -92,7 +92,12 @@ public sealed class AdjacentSidecarsBuilder
         return this;
     }
 
-    /// <summary>Provision a Service Bus emulator sidecar. Default image <c>mcr.microsoft.com/azure-messaging/servicebus-emulator:latest</c>, port <c>5672</c>.</summary>
+    /// <summary>
+    /// Provision a Service Bus emulator sidecar. Default image <c>mcr.microsoft.com/azure-messaging/servicebus-emulator:latest</c>,
+    /// AMQP port <c>5672</c>, management and health port <c>5300</c>. The emulator stores its data in SQL Server, so this also
+    /// provisions a SQL Server service, plus a small readiness service for <c>docker compose up --wait</c> to wait on.
+    /// The SQL Server <c>sa</c> password is required: see <see cref="ServiceBusEmulatorSidecar.SqlPassword"/>.
+    /// </summary>
     public AdjacentSidecarsBuilder WithServiceBusEmulator(Action<ServiceBusEmulatorSidecar>? configure = null)
     {
         _serviceBus = new ServiceBusEmulatorSidecar();
@@ -253,34 +258,107 @@ public sealed class AzuriteSidecar
         $"TableEndpoint=http://localhost:{TablePort}/{DefaultAccountName};";
 }
 
-/// <summary>Service Bus emulator sidecar. Default <c>mcr.microsoft.com/azure-messaging/servicebus-emulator:latest</c> on port 5672.</summary>
+/// <summary>
+/// Service Bus emulator sidecar. Default <c>mcr.microsoft.com/azure-messaging/servicebus-emulator:latest</c> on port 5672.
+/// </summary>
+/// <remarks>
+/// Three compose services are generated: the emulator, the SQL Server it stores its data in, and a readiness
+/// service. The emulator image has no shell and no HTTP client, so it cannot run a healthcheck of its own; the
+/// readiness service becomes healthy when the emulator's <c>/health</c> endpoint answers 200, which gives
+/// <c>docker compose up --wait</c> something to wait for. It runs from the SQL Server image, so nothing else is pulled.
+/// </remarks>
 public sealed class ServiceBusEmulatorSidecar
 {
     private int _hostPort = 5672;
-    private bool _hostPortExplicit;
+    private int _managementHostPort = 5300;
+    private bool _hostPortExplicit, _managementHostPortExplicit;
     private bool _offsetApplied;
+    private string? _sqlPassword;
+    private int? _sqlWaitIntervalSeconds;
 
     public string Image { get; set; } = "mcr.microsoft.com/azure-messaging/servicebus-emulator:latest";
     public int HostPort { get => _hostPort; set { _hostPort = value; _hostPortExplicit = true; } }
+
+    /// <summary>Host port for the emulator's management API and <c>/health</c> endpoint (container port 5300).</summary>
+    public int ManagementHostPort { get => _managementHostPort; set { _managementHostPort = value; _managementHostPortExplicit = true; } }
+
+    /// <summary>Compose service name of the emulator. The readiness service is named <c>{ServiceName}-ready</c>.</summary>
     public string ServiceName { get; set; } = "servicebus";
     /// <summary>
     /// Optional path to a Service Bus emulator config file (<c>Config.json</c>). When set,
     /// the compose YAML mounts it into the container at <c>/ServiceBus_Emulator/ConfigFiles/Config.json</c>.
     /// </summary>
     public string? ConfigJsonPath { get; set; }
+
+    /// <summary>
+    /// Value of <c>ACCEPT_EULA</c> for both the emulator and SQL Server. <c>Y</c> (the default) accepts the license
+    /// terms of both products.
+    /// </summary>
     public string EmulatorAcceptEula { get; set; } = "Y";
+
+    /// <summary>
+    /// SQL Server image. The readiness service runs from it too, so it must contain <c>/bin/bash</c>, as Microsoft's
+    /// SQL Server images do.
+    /// </summary>
+    public string SqlImage { get; set; } = "mcr.microsoft.com/mssql/server:2022-latest";
+
+    /// <summary>Compose service name of the SQL Server, which is also its host name for the emulator.</summary>
+    public string SqlServiceName { get; set; } = "mssql";
+
+    /// <summary>
+    /// SQL Server <c>sa</c> password, given to both SQL Server and the emulator. There is no default. When it is
+    /// <c>null</c>, the compose file reads the <c>MSSQL_SA_PASSWORD</c> environment variable, and <c>docker compose</c>
+    /// stops with an error if that is not set. When it is set, its value is written into the compose YAML.
+    /// SQL Server refuses to start with a password that does not meet its password policy.
+    /// </summary>
+    public string? SqlPassword
+    {
+        get => _sqlPassword;
+        set
+        {
+            if (value is not null && string.IsNullOrWhiteSpace(value))
+                throw new ArgumentException("SQL Server password must not be empty.", nameof(value));
+            _sqlPassword = value;
+        }
+    }
+
+    /// <summary>
+    /// Seconds the emulator waits before its first attempt to reach SQL Server (<c>SQL_WAIT_INTERVAL</c>). <c>null</c>
+    /// keeps the image's own default. The emulator is only started once SQL Server is healthy, so a low value is safe.
+    /// </summary>
+    public int? SqlWaitIntervalSeconds
+    {
+        get => _sqlWaitIntervalSeconds;
+        set
+        {
+            if (value is < 1)
+                throw new ArgumentOutOfRangeException(nameof(value), value, "SQL wait interval must be at least 1 second.");
+            _sqlWaitIntervalSeconds = value;
+        }
+    }
 
     public ServiceBusEmulatorSidecar WithImage(string image) { Image = image; return this; }
     public ServiceBusEmulatorSidecar WithHostPort(int port) { HostPort = port; return this; }
+    /// <summary>Sets <see cref="ManagementHostPort"/>.</summary>
+    public ServiceBusEmulatorSidecar WithManagementHostPort(int port) { ManagementHostPort = port; return this; }
     public ServiceBusEmulatorSidecar WithServiceName(string name) { ServiceName = name; return this; }
     public ServiceBusEmulatorSidecar WithConfigJson(string path) { ConfigJsonPath = path; return this; }
+    /// <summary>Sets <see cref="SqlImage"/>.</summary>
+    public ServiceBusEmulatorSidecar WithSqlImage(string image) { SqlImage = image; return this; }
+    /// <summary>Sets <see cref="SqlServiceName"/>.</summary>
+    public ServiceBusEmulatorSidecar WithSqlServiceName(string name) { SqlServiceName = name; return this; }
+    /// <summary>Sets <see cref="SqlPassword"/>.</summary>
+    public ServiceBusEmulatorSidecar WithSqlPassword(string pwd) { SqlPassword = pwd; return this; }
+    /// <summary>Sets <see cref="SqlWaitIntervalSeconds"/>.</summary>
+    public ServiceBusEmulatorSidecar WithSqlWaitInterval(int seconds) { SqlWaitIntervalSeconds = seconds; return this; }
 
-    /// <summary>#18: shift the (non-overridden) host port into this worker's band. Idempotent.</summary>
+    /// <summary>#18: shift the (non-overridden) host ports into this worker's band. Idempotent.</summary>
     internal void ApplyWorkerPortOffset(int offset)
     {
         if (_offsetApplied) return;
         _offsetApplied = true;
         if (!_hostPortExplicit) _hostPort += offset;
+        if (!_managementHostPortExplicit) _managementHostPort += offset;
     }
 
     internal string ConnectionString() =>
