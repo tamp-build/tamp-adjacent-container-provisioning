@@ -166,6 +166,107 @@ public sealed class AdjacentSidecarsTests
         Assert.Contains("Endpoint=sb://localhost:15672/", spec.ExportedEnvVars["TAMP_SBUS_CONNECTION"]);
     }
 
+    /// <summary>The lines of one compose service, from its name to the next service or section.</summary>
+    private static string Service(string yaml, string name)
+    {
+        var m = System.Text.RegularExpressions.Regex.Match(yaml, $@"(?m)^  {name}:\n(?:    .*\n)+");
+        Assert.True(m.Success, $"no service '{name}' in:\n{yaml}");
+        return m.Value;
+    }
+
+    [Fact]
+    public void ServiceBus_Provisions_The_Sql_Server_It_Depends_On()
+    {
+        var y = AdjacentSidecars.ProvisionAll()
+            .WithServiceBusEmulator(s => s.WithSqlPassword("Made-Up_1228x")).Build().ComposeYaml;
+        var emulator = Service(y, "servicebus");
+        var sql = Service(y, "mssql");
+
+        Assert.Contains("SQL_SERVER: ${SQL_SERVER:-mssql}\n", emulator);
+        Assert.Contains("    depends_on:\n      mssql:\n        condition: service_healthy\n", emulator);
+        Assert.Contains("image: mcr.microsoft.com/mssql/server:2022-latest\n", sql);
+        Assert.Contains("ACCEPT_EULA: Y\n", sql);
+        Assert.Contains("healthcheck:", sql);   // condition: service_healthy needs one
+        Assert.Contains("MSSQL_SA_PASSWORD: \"Made-Up_1228x\"\n", emulator);
+        Assert.Contains("MSSQL_SA_PASSWORD: \"Made-Up_1228x\"\n", sql);
+    }
+
+    [Fact]
+    public void ServiceBus_Without_A_Password_Requires_The_Environment_Variable()
+    {
+        var y = AdjacentSidecars.ProvisionAll().WithServiceBusEmulator().Build().ComposeYaml;
+        // ":?" makes docker compose stop when the variable is missing; ":-" would be a built-in password.
+        Assert.Contains("MSSQL_SA_PASSWORD: \"${MSSQL_SA_PASSWORD:?", Service(y, "servicebus"));
+        Assert.Contains("MSSQL_SA_PASSWORD: \"${MSSQL_SA_PASSWORD:?", Service(y, "mssql"));
+        Assert.DoesNotContain("MSSQL_SA_PASSWORD:-", y);
+    }
+
+    [Fact]
+    public void ServiceBus_Password_Is_Escaped_For_Yaml_And_Compose_Interpolation()
+    {
+        var y = AdjacentSidecars.ProvisionAll()
+            .WithServiceBusEmulator(s => s.WithSqlPassword("Ma$de\"U\\p #1: ${x}")).Build().ComposeYaml;
+        const string expected = "MSSQL_SA_PASSWORD: \"Ma$$de\\\"U\\\\p #1: $${x}\"\n";
+        Assert.Contains(expected, Service(y, "servicebus"));
+        Assert.Contains(expected, Service(y, "mssql"));
+    }
+
+    [Fact]
+    public void ServiceBus_Sql_Options_Are_Used()
+    {
+        var y = AdjacentSidecars.ProvisionAll()
+            .WithServiceBusEmulator(s => s.WithSqlImage("example/sql:1").WithSqlServiceName("sbus-sql").WithSqlWaitInterval(3))
+            .Build().ComposeYaml;
+        var emulator = Service(y, "servicebus");
+        Assert.Contains("SQL_SERVER: ${SQL_SERVER:-sbus-sql}\n", emulator);
+        Assert.Contains("      sbus-sql:\n        condition: service_healthy\n", emulator);
+        Assert.Contains("SQL_WAIT_INTERVAL: \"3\"\n", emulator);
+        Assert.Contains("image: example/sql:1\n", Service(y, "sbus-sql"));
+        Assert.Contains("image: example/sql:1\n", Service(y, "servicebus-ready"));
+    }
+
+    [Fact]
+    public void ServiceBus_Rejects_An_Empty_Password_And_A_Wait_Below_One_Second()
+    {
+        var s = new ServiceBusEmulatorSidecar();
+        Assert.Throws<ArgumentException>(() => s.WithSqlPassword(" "));
+        Assert.Throws<ArgumentOutOfRangeException>(() => s.WithSqlWaitInterval(0));
+    }
+
+    [Fact]
+    public void ServiceBus_Readiness_Is_Checked_From_Outside_The_Distroless_Emulator()
+    {
+        var y = AdjacentSidecars.ProvisionAll()
+            .WithServiceBusEmulator(s => s.WithServiceName("bus")).Build().ComposeYaml;
+        // The emulator image has no shell or client binary, so any healthcheck in it can only fail.
+        Assert.DoesNotContain("healthcheck", Service(y, "bus"));
+
+        var ready = Service(y, "bus-ready");
+        Assert.Contains("    depends_on:\n      - bus\n", ready);
+        Assert.Contains("healthcheck:", ready);
+        Assert.Contains("/dev/tcp/bus/5300", ready);
+        Assert.Contains("GET /health", ready);
+    }
+
+    [Fact]
+    public void ServiceBus_Publishes_The_Management_Port()
+    {
+        string Yaml(Func<AdjacentSidecarsBuilder, AdjacentSidecarsBuilder> scope, Action<ServiceBusEmulatorSidecar>? configure = null)
+            => Service(scope(AdjacentSidecars.ProvisionAll()).WithServiceBusEmulator(configure).Build().ComposeYaml, "servicebus");
+
+        Assert.Contains("- \"5300:5300\"\n", Yaml(b => b.WithPerWorker(false)));
+        Assert.Contains($"- \"{5300 + WorkerScope.PortOffset("agent-3")}:5300\"\n", Yaml(b => b.WithWorkerScope("agent-3")));
+        Assert.Contains("- \"15300:5300\"\n", Yaml(b => b.WithWorkerScope("agent-3"), s => s.WithManagementHostPort(15300)));
+    }
+
+    [Fact]
+    public void ServiceBus_Only_Spec_Has_No_Empty_Volumes_Section()
+    {
+        // docker compose rejects a bare "volumes:" key: "volumes must be a mapping".
+        var y = AdjacentSidecars.ProvisionAll().WithServiceBusEmulator().Build().ComposeYaml;
+        Assert.DoesNotContain("\nvolumes:", y);
+    }
+
     // ─── All-three combo ─────────────────────────────────────────────────
 
     [Fact]

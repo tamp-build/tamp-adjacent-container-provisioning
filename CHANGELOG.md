@@ -7,6 +7,26 @@ versions follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-28 - The Service Bus emulator starts
+
+Everyone who used `WithServiceBusEmulator()` was affected; Postgres and Azurite output is unchanged.
+
+### Fixed
+
+- **`WithServiceBusEmulator` now provisions the SQL Server the emulator needs** (#20). The emulator stores its data in SQL Server, but the generated file pointed it at a host named `mssql` that no service provided, so the emulator never came up. The file now has an `mssql` service (`mcr.microsoft.com/mssql/server:2022-latest`), and the emulator starts once that accepts logins.
+- **A spec with only the Service Bus emulator loads** (#20). It ended in an empty `volumes:` key, which `docker compose` rejects with `volumes must be a mapping`.
+- **`docker compose up --wait` succeeds when the emulator is ready** (#21). The emulator's healthcheck ran a shell and `nc`, and the image has neither, so the container was always reported unhealthy. That healthcheck is gone. A new service, `servicebus-ready`, becomes healthy when the emulator's `/health` endpoint answers 200.
+
+### Added
+
+- `ServiceBusEmulatorSidecar`: `WithSqlPassword`, `WithSqlImage`, `WithSqlServiceName`, `WithSqlWaitInterval` and `WithManagementHostPort`, with matching properties. The emulator's management port (5300) is now published, shifted per worker like the other ports.
+
+### After upgrading
+
+- **Supply the SQL Server `sa` password**: call `WithSqlPassword(...)`, or set `MSSQL_SA_PASSWORD` for each `docker compose` call, `down` included. The password that used to be written into the generated file as a fallback is removed, and `docker compose` now stops with an error when there is none.
+- `ACCEPT_EULA`, `Y` by default as before, now also accepts the SQL Server license terms.
+- If you added your own `mssql` service in a second compose file, remove it, or keep it and check the merged result: both now define the same service.
+
 ## [0.2.0] - 2026-11-20 - .NET 11 in, .NET 8 and .NET 9 out
 
 ### Changed
